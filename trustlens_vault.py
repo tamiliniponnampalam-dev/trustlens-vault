@@ -1,19 +1,9 @@
 """
-TrustLens Vault — Offline Image Security & Integrity Auditor
-
-Features:
-- Image integrity scanning
-- SHA-256 and perceptual hashing
-- Metadata analysis
-- Rule-based LSB/entropy steganalysis indicators
-- Password-based AES-256-GCM encryption and decryption
-- Decryption integrity verification
-- SQLite scan/vault history
-- JSON and CSV report export
+TrustLens Vault
+Offline Image Security and Integrity Auditing System
 
 Run:
-    pip install streamlit pillow cryptography numpy pandas
-    streamlit run trustlens_vault.py
+    python -m streamlit run trustlens_vault.py
 """
 
 import base64
@@ -23,33 +13,44 @@ import io
 import json
 import os
 import sqlite3
-import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ExifTags
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from PIL import ExifTags, Image
 
 APP_TITLE = "TrustLens Vault"
 DB_PATH = "trustlens_vault.db"
-REPORT_DIR = Path("reports")
-REPORT_DIR.mkdir(exist_ok=True)
+VAULT_DIR = Path("vault")
+VAULT_DIR.mkdir(exist_ok=True)
 
-SUPPORTED_IMAGE_TYPES = ["png", "jpg", "jpeg", "bmp", "webp"]
+SUPPORTED_TYPES = ["png", "jpg", "jpeg", "bmp", "webp"]
+MAX_FILE_BYTES = 25 * 1024 * 1024
+
+KDF_ITERATIONS = 390000
+ALGORITHM = "AES-256-GCM"
+KDF_NAME = "PBKDF2-HMAC-SHA256"
+
+STEGO_MAGIC = b"TLV1"
+STEGO_HEADER_BYTES = 4 + 16 + 12 + 4
 
 
-# -----------------------------
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ------------------------------
 # Database
-# -----------------------------
+# ------------------------------
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+def init_database():
+    connection = sqlite3.connect(DB_PATH)
+    cursor = connection.cursor()
 
     cursor.execute(
         """
@@ -76,8 +77,6 @@ def init_db():
             encrypted_file_name TEXT,
             original_sha256 TEXT,
             perceptual_hash TEXT,
-            salt TEXT,
-            nonce TEXT,
             algorithm TEXT,
             kdf TEXT,
             created_at TEXT,
@@ -87,17 +86,18 @@ def init_db():
         """
     )
 
-    conn.commit()
-    conn.close()
+    connection.commit()
+    connection.close()
 
 
-def save_scan(record):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+def save_scan_record(record):
+    connection = sqlite3.connect(DB_PATH)
+    cursor = connection.cursor()
     cursor.execute(
         """
         INSERT INTO scans
-        (file_name, file_size, sha256, perceptual_hash, risk_score, risk_level, findings, scan_time, user_notes)
+        (file_name, file_size, sha256, perceptual_hash, risk_score,
+         risk_level, findings, scan_time, user_notes)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
@@ -109,319 +109,449 @@ def save_scan(record):
             record["risk_level"],
             json.dumps(record["findings"]),
             record["scan_time"],
-            record.get("user_notes", ""),
+            record["user_notes"],
         ),
     )
-    conn.commit()
-    scan_id = cursor.lastrowid
-    conn.close()
-    return scan_id
+    connection.commit()
+    record_id = cursor.lastrowid
+    connection.close()
+    return record_id
 
 
 def save_vault_record(record):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    connection = sqlite3.connect(DB_PATH)
+    cursor = connection.cursor()
     cursor.execute(
         """
         INSERT INTO vault_records
-        (original_file_name, encrypted_file_name, original_sha256, perceptual_hash,
-         salt, nonce, algorithm, kdf, created_at, last_decrypted_at, last_integrity_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (original_file_name, encrypted_file_name, original_sha256,
+         perceptual_hash, algorithm, kdf, created_at,
+         last_decrypted_at, last_integrity_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             record["original_file_name"],
             record["encrypted_file_name"],
             record["original_sha256"],
             record["perceptual_hash"],
-            record["salt"],
-            record["nonce"],
             record["algorithm"],
             record["kdf"],
             record["created_at"],
-            record.get("last_decrypted_at", ""),
-            record.get("last_integrity_status", ""),
+            "",
+            "",
         ),
     )
-    conn.commit()
-    vault_id = cursor.lastrowid
-    conn.close()
-    return vault_id
+    connection.commit()
+    record_id = cursor.lastrowid
+    connection.close()
+    return record_id
 
 
-def update_vault_decryption(vault_id, integrity_status):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+def update_vault_after_decryption(encrypted_file_name, status):
+    connection = sqlite3.connect(DB_PATH)
+    cursor = connection.cursor()
     cursor.execute(
         """
         UPDATE vault_records
         SET last_decrypted_at = ?, last_integrity_status = ?
-        WHERE id = ?
+        WHERE encrypted_file_name = ?
         """,
-        (datetime.utcnow().isoformat(), integrity_status, vault_id),
+        (now_iso(), status, encrypted_file_name),
     )
-    conn.commit()
-    conn.close()
+    connection.commit()
+    connection.close()
 
 
-def get_history():
-    conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("SELECT * FROM scans ORDER BY id DESC", conn)
-    conn.close()
-    return df
+def read_table(query):
+    connection = sqlite3.connect(DB_PATH)
+    table = pd.read_sql_query(query, connection)
+    connection.close()
+    return table
 
 
-def get_vault_history():
-    conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("SELECT * FROM vault_records ORDER BY id DESC", conn)
-    conn.close()
-    return df
+# ------------------------------
+# Hashing helpers
+# ------------------------------
 
-
-# -----------------------------
-# Hashing and image analysis
-# -----------------------------
-
-def calculate_sha256(file_bytes):
-    return hashlib.sha256(file_bytes).hexdigest()
+def calculate_sha256(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def calculate_perceptual_hash(image, hash_size=8):
-    """
-    Simple average-hash perceptual hash.
-    This detects visually similar images after resizing or recompression.
-    """
-    gray = image.convert("L").resize((hash_size, hash_size), Image.Resampling.LANCZOS)
+    gray = image.convert("L").resize(
+        (hash_size, hash_size), Image.Resampling.LANCZOS
+    )
     pixels = np.array(gray, dtype=np.float64)
-    average = pixels.mean()
-    bits = pixels > average
-    return "".join("1" if value else "0" for value in bits.flatten())
+    bits = pixels > pixels.mean()
+    return "".join("1" if bit else "0" for bit in bits.flatten())
 
 
-def hamming_distance(hash_a, hash_b):
-    if len(hash_a) != len(hash_b):
-        return 999
-    return sum(a != b for a, b in zip(hash_a, hash_b))
+def hamming_distance(hash_one, hash_two):
+    if len(hash_one) != len(hash_two):
+        return None
+    return sum(a != b for a, b in zip(hash_one, hash_two))
 
 
-def calculate_entropy(array):
-    values, counts = np.unique(array, return_counts=True)
+# ------------------------------
+# Image analysis
+# ------------------------------
+
+def calculate_entropy(values):
+    _, counts = np.unique(values, return_counts=True)
     probabilities = counts / counts.sum()
     return float(-np.sum(probabilities * np.log2(probabilities)))
 
 
 def analyse_lsb(image):
-    """
-    Rule-based LSB randomness indicator.
-    This is not proof of hidden data; it is only an indicator.
-    """
-    image = image.convert("RGB")
-    array = np.array(image)
+    pixel_array = np.array(image.convert("RGB"), dtype=np.uint8)
+    lsb_bits = (pixel_array & 1).flatten()
 
-    lsb_red = array[:, :, 0] & 1
-    lsb_green = array[:, :, 1] & 1
-    lsb_blue = array[:, :, 2] & 1
+    entropy = calculate_entropy(lsb_bits)
+    ones_ratio = float(lsb_bits.mean())
 
-    lsb_combined = np.concatenate(
-        [lsb_red.flatten(), lsb_green.flatten(), lsb_blue.flatten()]
-    )
+    score = 0
+    if entropy > 0.9995:
+        score += 15
+    elif entropy > 0.998:
+        score += 8
 
-    entropy = calculate_entropy(lsb_combined)
-    ones_ratio = float(lsb_combined.mean())
+    if 0.49 <= ones_ratio <= 0.51:
+        score += 5
 
-    # A perfectly random LSB plane has entropy close to 1.0.
-    # Natural images can also have high LSB entropy, so this is only an indicator.
-    lsb_score = 0
-    if entropy > 0.995:
-        lsb_score += 20
-    elif entropy > 0.985:
-        lsb_score += 10
-
-    if 0.48 <= ones_ratio <= 0.52:
-        lsb_score += 5
+    if score > 0:
+        explanation = (
+            "LSB bits look very random. This is common in natural photos, "
+            "but it can also indicate hidden data. It is an indicator, not proof."
+        )
+    else:
+        explanation = "LSB statistics do not show an obvious anomaly."
 
     return {
         "lsb_entropy": round(entropy, 6),
         "lsb_ones_ratio": round(ones_ratio, 6),
-        "lsb_indicator_score": lsb_score,
-        "explanation": (
-            "LSB entropy is unusually high. This can occur in normal photos, "
-            "but it may also indicate hidden data. Treat this as an indicator, not proof."
-            if lsb_score > 0
-            else "LSB statistics do not show an obvious anomaly."
-        ),
+        "indicator_score": score,
+        "explanation": explanation,
     }
+
+
+def lsb_plane_image(image, max_side=512):
+    red_channel = np.array(image.convert("RGB"), dtype=np.uint8)[:, :, 0] & 1
+    plane = Image.fromarray((red_channel * 255).astype(np.uint8))
+    plane.thumbnail((max_side, max_side), Image.Resampling.NEAREST)
+    return plane
+
+
+def has_trustlens_marker(image):
+    flat = np.array(image.convert("RGB"), dtype=np.uint8).flatten()
+    if flat.size < 32:
+        return False
+    marker = np.packbits(flat[:32] & 1).tobytes()
+    return marker == STEGO_MAGIC
+
+
+def trailing_data_size(file_bytes):
+    if file_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        position = file_bytes.rfind(b"IEND")
+        if position == -1:
+            return 0
+        return max(0, len(file_bytes) - (position + 8))
+
+    if file_bytes[:2] == b"\xff\xd8":
+        position = file_bytes.rfind(b"\xff\xd9")
+        if position == -1:
+            return 0
+        return max(0, len(file_bytes) - (position + 2))
+
+    return 0
 
 
 def extract_metadata(image):
     metadata = {}
     try:
-        exif = image.getexif()
-        for tag_id, value in exif.items():
-            tag = ExifTags.TAGS.get(tag_id, tag_id)
-            metadata[str(tag)] = str(value)
+        for tag_id, value in image.getexif().items():
+            tag_name = ExifTags.TAGS.get(tag_id, tag_id)
+            metadata[str(tag_name)] = str(value)[:200]
     except Exception:
         metadata["error"] = "Metadata could not be read."
-
     return metadata
 
 
-def analyse_metadata(metadata, file_name):
-    findings = []
-    score = 0
-
-    if not metadata or metadata.get("error"):
-        findings.append(
-            {
-                "finding": "Metadata missing or unreadable",
-                "evidence": "No usable EXIF metadata was found.",
-                "score": 10,
-                "explanation": "Missing metadata is common after editing or sharing, but it reduces traceability.",
-            }
-        )
-        score += 10
-
-    software_fields = ["Software", "ProcessingSoftware", "Artist", "Creator"]
-    found_software = [field for field in software_fields if field in metadata]
-
-    if found_software:
-        findings.append(
-            {
-                "finding": "Editing or authoring software detected",
-                "evidence": ", ".join(found_software),
-                "score": 10,
-                "explanation": "The image contains software-related metadata. This does not prove manipulation.",
-            }
-        )
-        score += 10
-
-    return findings, score
+def get_risk_level(score):
+    if score <= 24:
+        return "Low"
+    if score <= 59:
+        return "Medium"
+    return "High"
 
 
 def analyse_image(file_bytes, file_name):
+    sha256_hash = calculate_sha256(file_bytes)
+
     try:
         image = Image.open(io.BytesIO(file_bytes))
         image.load()
     except Exception as error:
         return {
             "file_name": file_name,
-            "error": f"Unable to read image: {error}",
+            "file_size": len(file_bytes),
+            "sha256": sha256_hash,
+            "perceptual_hash": "",
+            "metadata": {},
+            "lsb_analysis": {},
+            "findings": [
+                {
+                    "finding": "Invalid or unsupported image",
+                    "evidence": str(error),
+                    "score": 100,
+                    "explanation": "The file could not be opened as a valid image.",
+                }
+            ],
             "risk_score": 100,
             "risk_level": "High",
-            "findings": [],
+            "scan_time": now_iso(),
+            "user_notes": "",
+            "image": None,
         }
 
-    sha256 = calculate_sha256(file_bytes)
-    perceptual_hash = calculate_perceptual_hash(image)
+    findings = []
 
     metadata = extract_metadata(image)
-    metadata_findings, metadata_score = analyse_metadata(metadata, file_name)
+    if not metadata or "error" in metadata:
+        findings.append(
+            {
+                "finding": "Metadata missing or unreadable",
+                "evidence": "No usable EXIF metadata was found.",
+                "score": 10,
+                "explanation": (
+                    "Missing metadata is common after editing or sharing, "
+                    "but it reduces traceability."
+                ),
+            }
+        )
+    else:
+        software_fields = [
+            field
+            for field in ["Software", "ProcessingSoftware", "Artist"]
+            if field in metadata
+        ]
+        if software_fields:
+            findings.append(
+                {
+                    "finding": "Editing or authoring software detected",
+                    "evidence": ", ".join(software_fields),
+                    "score": 10,
+                    "explanation": (
+                        "Software-related metadata is present. "
+                        "This does not prove manipulation."
+                    ),
+                }
+            )
+
+    trailing_bytes = trailing_data_size(file_bytes)
+    if trailing_bytes > 4:
+        findings.append(
+            {
+                "finding": "Data found after image end marker",
+                "evidence": f"{trailing_bytes} extra bytes after the image data.",
+                "score": 25,
+                "explanation": (
+                    "Extra bytes after the end of the image can indicate appended "
+                    "data. This is an indicator, not proof."
+                ),
+            }
+        )
+
     lsb_result = analyse_lsb(image)
-
-    findings = []
-    findings.extend(metadata_findings)
-
-    if lsb_result["lsb_indicator_score"] > 0:
+    if lsb_result["indicator_score"] > 0:
         findings.append(
             {
                 "finding": "Unusual LSB statistics",
-                "evidence": f"LSB entropy: {lsb_result['lsb_entropy']}; ones ratio: {lsb_result['lsb_ones_ratio']}",
-                "score": lsb_result["lsb_indicator_score"],
+                "evidence": (
+                    f"LSB entropy: {lsb_result['lsb_entropy']}, "
+                    f"ones ratio: {lsb_result['lsb_ones_ratio']}"
+                ),
+                "score": lsb_result["indicator_score"],
                 "explanation": lsb_result["explanation"],
             }
         )
 
-    risk_score = min(100, metadata_score + lsb_result["lsb_indicator_score"])
+    if has_trustlens_marker(image):
+        findings.append(
+            {
+                "finding": "TrustLens hidden-message marker found",
+                "evidence": "The first pixel bits match the TrustLens marker.",
+                "score": 40,
+                "explanation": (
+                    "This image appears to contain a message hidden by TrustLens Vault. "
+                    "Use the Reveal tab with the password to read it."
+                ),
+            }
+        )
 
-    if risk_score <= 24:
-        risk_level = "Low"
-    elif risk_score <= 59:
-        risk_level = "Medium"
-    else:
-        risk_level = "High"
+    total_score = min(100, sum(item["score"] for item in findings))
 
     return {
         "file_name": file_name,
         "file_size": len(file_bytes),
-        "sha256": sha256,
-        "perceptual_hash": perceptual_hash,
+        "sha256": sha256_hash,
+        "perceptual_hash": calculate_perceptual_hash(image),
         "metadata": metadata,
         "lsb_analysis": lsb_result,
         "findings": findings,
-        "risk_score": risk_score,
-        "risk_level": risk_level,
-        "scan_time": datetime.utcnow().isoformat(),
+        "risk_score": total_score,
+        "risk_level": get_risk_level(total_score),
+        "scan_time": now_iso(),
         "user_notes": "",
+        "image": image,
     }
 
 
-# -----------------------------
+# ------------------------------
 # Encryption and decryption
-# -----------------------------
-
-KDF_ITERATIONS = 390_000
-ALGORITHM = "AES-256-GCM"
-KDF_NAME = "PBKDF2-HMAC-SHA256"
-
+# ------------------------------
 
 def derive_key(password, salt):
-    kdf = PBKDF2HMAC(
+    key_deriver = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
         iterations=KDF_ITERATIONS,
     )
-    return kdf.derive(password.encode("utf-8"))
+    return key_deriver.derive(password.encode("utf-8"))
 
 
-def encrypt_image(file_bytes, password):
+def encrypt_image_bytes(file_bytes, password, original_sha256):
     salt = os.urandom(16)
     nonce = os.urandom(12)
     key = derive_key(password, salt)
 
-    aesgcm = AESGCM(key)
-    ciphertext = aesgcm.encrypt(nonce, file_bytes, None)
+    ciphertext = AESGCM(key).encrypt(
+        nonce, file_bytes, original_sha256.encode("utf-8")
+    )
 
     envelope = {
-        "version": 1,
+        "version": 2,
         "algorithm": ALGORITHM,
         "kdf": KDF_NAME,
         "kdf_iterations": KDF_ITERATIONS,
-        "salt": base64.b64encode(salt).decode(),
-        "nonce": base64.b64encode(nonce).decode(),
-        "ciphertext": base64.b64encode(ciphertext).decode(),
-        "created_at": datetime.utcnow().isoformat(),
+        "original_sha256": original_sha256,
+        "salt": base64.b64encode(salt).decode("utf-8"),
+        "nonce": base64.b64encode(nonce).decode("utf-8"),
+        "ciphertext": base64.b64encode(ciphertext).decode("utf-8"),
+        "created_at": now_iso(),
     }
 
-    return json.dumps(envelope).encode("utf-8"), salt, nonce
+    return json.dumps(envelope).encode("utf-8")
 
 
-def decrypt_image(encrypted_bytes, password):
+def decrypt_image_bytes(encrypted_bytes, password):
     try:
         envelope = json.loads(encrypted_bytes.decode("utf-8"))
-    except Exception:
-        return None, "Invalid TrustLens Vault file format."
-
-    try:
         salt = base64.b64decode(envelope["salt"])
         nonce = base64.b64decode(envelope["nonce"])
         ciphertext = base64.b64decode(envelope["ciphertext"])
-        key = derive_key(password, salt)
-
-        aesgcm = AESGCM(key)
-        plaintext = aesgcm.decrypt(nonce, ciphertext, None)
-        return plaintext, "Decryption successful."
+        stored_hash = envelope["original_sha256"]
+        iterations = int(envelope.get("kdf_iterations", KDF_ITERATIONS))
     except Exception:
-        return None, "Decryption failed. Incorrect password or corrupted encrypted file."
+        return None, None, "Invalid TrustLens Vault encrypted file."
+
+    try:
+        key_deriver = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=iterations,
+        )
+        key = key_deriver.derive(password.encode("utf-8"))
+        plaintext = AESGCM(key).decrypt(
+            nonce, ciphertext, stored_hash.encode("utf-8")
+        )
+        return plaintext, stored_hash, "Decryption successful."
+    except Exception:
+        return None, None, "Decryption failed. Wrong password or the file was modified."
 
 
-# -----------------------------
+# ------------------------------
+# Hide and reveal text (LSB)
+# ------------------------------
+
+def embed_text_in_image(file_bytes, message, password):
+    image = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+    pixel_array = np.array(image, dtype=np.uint8)
+    flat_pixels = pixel_array.flatten()
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    key = derive_key(password, salt)
+    ciphertext = AESGCM(key).encrypt(nonce, message.encode("utf-8"), None)
+
+    payload = (
+        STEGO_MAGIC
+        + salt
+        + nonce
+        + len(ciphertext).to_bytes(4, "big")
+        + ciphertext
+    )
+
+    bits = np.unpackbits(np.frombuffer(payload, dtype=np.uint8))
+
+    if bits.size > flat_pixels.size:
+        raise ValueError(
+            "Message is too long for this image. Use a larger image or a shorter message."
+        )
+
+    flat_pixels[: bits.size] = (flat_pixels[: bits.size] & 0xFE) | bits
+    stego_array = flat_pixels.reshape(pixel_array.shape)
+
+    output = io.BytesIO()
+    Image.fromarray(stego_array).save(output, format="PNG")
+    return output.getvalue()
+
+
+def extract_text_from_image(file_bytes, password):
+    try:
+        image = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        flat_pixels = np.array(image, dtype=np.uint8).flatten()
+
+        if flat_pixels.size < STEGO_HEADER_BYTES * 8:
+            return None, "Image is too small to contain a hidden message."
+
+        header = np.packbits(flat_pixels[: STEGO_HEADER_BYTES * 8] & 1).tobytes()
+
+        if header[:4] != STEGO_MAGIC:
+            return None, "No TrustLens hidden message found in this image."
+
+        salt = header[4:20]
+        nonce = header[20:32]
+        ciphertext_length = int.from_bytes(header[32:36], "big")
+        total_bits = (STEGO_HEADER_BYTES + ciphertext_length) * 8
+
+        if ciphertext_length <= 0 or total_bits > flat_pixels.size:
+            return None, "Hidden data is corrupted or invalid."
+
+        all_bytes = np.packbits(flat_pixels[:total_bits] & 1).tobytes()
+        ciphertext = all_bytes[STEGO_HEADER_BYTES:]
+
+        key = derive_key(password, salt)
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
+
+        return plaintext.decode("utf-8"), "Hidden message extracted successfully."
+    except Exception:
+        return None, "Extraction failed. Wrong password, or the image was modified."
+
+
+def stego_capacity_bytes(file_bytes):
+    image = Image.open(io.BytesIO(file_bytes))
+    width, height = image.size
+    total_bytes = (width * height * 3) // 8
+    return max(0, total_bytes - STEGO_HEADER_BYTES - 16)
+
+
+# ------------------------------
 # Reports
-# -----------------------------
+# ------------------------------
 
-def create_json_report(scan_result):
-    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    file_path = REPORT_DIR / f"trustlens_report_{timestamp}.json"
-
+def build_json_report(scan_result):
     report = {
         "project": APP_TITLE,
         "scan_time": scan_result["scan_time"],
@@ -432,338 +562,437 @@ def create_json_report(scan_result):
         "risk_score": scan_result["risk_score"],
         "risk_level": scan_result["risk_level"],
         "findings": scan_result["findings"],
-        "disclaimer": "TrustLens Vault provides indicators only. It does not prove that hidden data exists.",
+        "disclaimer": (
+            "TrustLens Vault provides indicators only. "
+            "It does not prove that hidden data exists."
+        ),
     }
-
-    with open(file_path, "w", encoding="utf-8") as file:
-        json.dump(report, file, indent=4)
-
-    return file_path
+    return json.dumps(report, indent=4)
 
 
-def create_csv_report(scan_result):
-    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    file_path = REPORT_DIR / f"trustlens_report_{timestamp}.csv"
+def build_csv_report(scan_result):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
 
-    with open(file_path, "w", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
-        writer.writerow(["Field", "Value"])
-        writer.writerow(["File name", scan_result["file_name"]])
-        writer.writerow(["SHA-256", scan_result["sha256"]])
-        writer.writerow(["Perceptual hash", scan_result["perceptual_hash"]])
-        writer.writerow(["Risk score", scan_result["risk_score"]])
-        writer.writerow(["Risk level", scan_result["risk_level"]])
+    writer.writerow(["Field", "Value"])
+    writer.writerow(["File name", scan_result["file_name"]])
+    writer.writerow(["SHA-256", scan_result["sha256"]])
+    writer.writerow(["Perceptual hash", scan_result["perceptual_hash"]])
+    writer.writerow(["Risk score", scan_result["risk_score"]])
+    writer.writerow(["Risk level", scan_result["risk_level"]])
 
-        for finding in scan_result["findings"]:
-            writer.writerow(["Finding", finding["finding"]])
-            writer.writerow(["Evidence", finding["evidence"]])
-            writer.writerow(["Explanation", finding["explanation"]])
+    for finding in scan_result["findings"]:
+        writer.writerow(["Finding", finding["finding"]])
+        writer.writerow(["Evidence", finding["evidence"]])
+        writer.writerow(["Explanation", finding["explanation"]])
 
-        writer.writerow(
-            [
-                "Disclaimer",
-                "TrustLens Vault provides indicators only. It does not prove that hidden data exists.",
-            ]
+    writer.writerow(
+        ["Disclaimer", "Indicators only. Not proof of hidden data."]
+    )
+    return buffer.getvalue()
+
+
+# ------------------------------
+# UI tabs
+# ------------------------------
+
+def check_file_size(uploaded_file):
+    if uploaded_file.size > MAX_FILE_BYTES:
+        st.error("File is larger than 25 MB. Please choose a smaller image.")
+        return False
+    return True
+
+
+def render_home():
+    st.subheader("Welcome to TrustLens Vault")
+    st.write(
+        """
+        TrustLens Vault helps you to:
+
+        - Scan images for integrity and hidden-data indicators.
+        - Encrypt private images with a password.
+        - Decrypt images and verify they match the original.
+        - Hide and reveal an encrypted text message inside a PNG image.
+        - Compare two images using cryptographic and perceptual hashes.
+        - Keep a local audit history.
+        """
+    )
+    st.info(
+        "All scanning, encryption, decryption, and storage happen locally. "
+        "Nothing is uploaded to the internet."
+    )
+
+
+def render_scan():
+    st.subheader("Scan an image")
+
+    uploaded = st.file_uploader("Upload an image", type=SUPPORTED_TYPES, key="scan_up")
+
+    if uploaded is None or not check_file_size(uploaded):
+        return
+
+    result = analyse_image(uploaded.getvalue(), uploaded.name)
+
+    col_one, col_two, col_three = st.columns(3)
+    col_one.metric("Risk score", result["risk_score"])
+    col_two.metric("Risk level", result["risk_level"])
+    col_three.metric("File size", f"{result['file_size'] / 1024:.1f} KB")
+
+    st.write("**SHA-256 hash**")
+    st.code(result["sha256"])
+    st.write("**Perceptual hash**")
+    st.code(result["perceptual_hash"] or "Not available")
+
+    st.subheader("Findings")
+    if not result["findings"]:
+        st.success("No obvious integrity or steganalysis indicators were found.")
+    else:
+        for finding in result["findings"]:
+            with st.expander(f"{finding['finding']} (+{finding['score']})"):
+                st.write(f"**Evidence:** {finding['evidence']}")
+                st.write(f"**Explanation:** {finding['explanation']}")
+
+    if result["image"] is not None:
+        st.subheader("Image and LSB plane")
+        image_col, lsb_col = st.columns(2)
+        image_col.image(result["image"], caption="Uploaded image")
+        lsb_col.image(
+            lsb_plane_image(result["image"]),
+            caption="Red-channel LSB plane (random noise can be normal)",
         )
 
-    return file_path
+        st.subheader("LSB analysis")
+        st.json(result["lsb_analysis"])
+
+    with st.expander("Show metadata"):
+        if result["metadata"]:
+            st.json(result["metadata"])
+        else:
+            st.warning("No readable metadata was found.")
+
+    notes = st.text_area("Reviewer notes", key="scan_notes")
+
+    if st.button("Save scan to history"):
+        result["user_notes"] = notes
+        scan_id = save_scan_record(result)
+        st.success(f"Scan saved. ID: {scan_id}")
+
+    st.download_button(
+        "Download JSON report",
+        data=build_json_report(result),
+        file_name="trustlens_report.json",
+        mime="application/json",
+    )
+    st.download_button(
+        "Download CSV report",
+        data=build_csv_report(result),
+        file_name="trustlens_report.csv",
+        mime="text/csv",
+    )
 
 
-# -----------------------------
-# Streamlit UI
-# -----------------------------
+def render_vault():
+    st.subheader("Secure Vault: encrypt an image")
+    st.warning(
+        "Use a strong password. If you lose it, the encrypted image cannot be recovered."
+    )
+
+    uploaded = st.file_uploader(
+        "Select an image to encrypt", type=SUPPORTED_TYPES, key="enc_up"
+    )
+    password = st.text_input("Encryption password", type="password", key="enc_pw")
+
+    if uploaded is not None and password and check_file_size(uploaded):
+        file_bytes = uploaded.getvalue()
+
+        try:
+            image = Image.open(io.BytesIO(file_bytes))
+            image.load()
+        except Exception:
+            st.error("This file is not a valid image.")
+            return
+
+        original_hash = calculate_sha256(file_bytes)
+        st.write("**Original SHA-256 hash**")
+        st.code(original_hash)
+
+        if st.button("Encrypt image"):
+            encrypted_bytes = encrypt_image_bytes(file_bytes, password, original_hash)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            encrypted_name = f"{Path(uploaded.name).stem}_{timestamp}.tlen"
+
+            with open(VAULT_DIR / encrypted_name, "wb") as encrypted_file:
+                encrypted_file.write(encrypted_bytes)
+
+            save_vault_record(
+                {
+                    "original_file_name": uploaded.name,
+                    "encrypted_file_name": encrypted_name,
+                    "original_sha256": original_hash,
+                    "perceptual_hash": calculate_perceptual_hash(image),
+                    "algorithm": ALGORITHM,
+                    "kdf": KDF_NAME,
+                    "created_at": now_iso(),
+                }
+            )
+
+            st.session_state["encrypted_result"] = {
+                "name": encrypted_name,
+                "data": encrypted_bytes,
+            }
+
+    result = st.session_state.get("encrypted_result")
+    if result:
+        st.success(f"Image encrypted. A copy is saved in the vault folder: {result['name']}")
+        st.download_button(
+            "Download encrypted file",
+            data=result["data"],
+            file_name=result["name"],
+            mime="application/octet-stream",
+        )
+
+
+def render_decrypt():
+    st.subheader("Decrypt and verify integrity")
+
+    encrypted_file = st.file_uploader(
+        "Select a .tlen file", type=["tlen"], key="dec_up"
+    )
+    password = st.text_input("Decryption password", type="password", key="dec_pw")
+
+    if encrypted_file is None or not password:
+        return
+
+    if st.button("Decrypt and verify"):
+        decrypted_bytes, stored_hash, message = decrypt_image_bytes(
+            encrypted_file.getvalue(), password
+        )
+
+        if decrypted_bytes is None:
+            st.error(message)
+            return
+
+        st.success(message)
+
+        decrypted_hash = calculate_sha256(decrypted_bytes)
+
+        try:
+            st.image(Image.open(io.BytesIO(decrypted_bytes)), caption="Decrypted image")
+        except Exception:
+            st.warning("Decrypted data could not be previewed as an image.")
+
+        st.write("**Decrypted SHA-256 hash**")
+        st.code(decrypted_hash)
+        st.write("**Original SHA-256 hash (stored in file)**")
+        st.code(stored_hash)
+
+        if decrypted_hash == stored_hash:
+            status = "Original image restored. Integrity verified."
+            st.success(status)
+        else:
+            status = "Integrity mismatch detected."
+            st.error(status)
+
+        update_vault_after_decryption(encrypted_file.name, status)
+
+        st.download_button(
+            "Download decrypted image",
+            data=decrypted_bytes,
+            file_name="decrypted_image.png",
+        )
+
+
+def render_hide_text():
+    st.subheader("Hide and reveal text")
+    st.info(
+        "Your message is encrypted with AES-GCM and then hidden in the image pixels. "
+        "The output is a PNG. Do not convert it to JPG or send it through apps that "
+        "recompress images, or the hidden data will be destroyed. "
+        "Use only images you own."
+    )
+
+    mode = st.radio("Choose action", ["Hide text", "Reveal text"], horizontal=True)
+
+    if mode == "Hide text":
+        cover = st.file_uploader(
+            "Select a cover image", type=SUPPORTED_TYPES, key="hide_up"
+        )
+        message = st.text_area("Message to hide", key="hide_msg")
+        password = st.text_input("Password", type="password", key="hide_pw")
+
+        if cover is not None and check_file_size(cover):
+            try:
+                capacity = stego_capacity_bytes(cover.getvalue())
+                st.caption(f"Approximate capacity: {capacity} bytes of text.")
+            except Exception:
+                st.error("This file is not a valid image.")
+                return
+
+            if message and password and st.button("Hide message"):
+                try:
+                    stego_bytes = embed_text_in_image(
+                        cover.getvalue(), message, password
+                    )
+                    st.session_state["stego_result"] = {
+                        "name": f"{Path(cover.name).stem}_hidden.png",
+                        "data": stego_bytes,
+                    }
+                except Exception as error:
+                    st.error(str(error))
+
+        result = st.session_state.get("stego_result")
+        if result:
+            st.success("Message hidden successfully.")
+            st.image(result["data"], caption="Output image (looks unchanged)")
+            st.download_button(
+                "Download PNG with hidden message",
+                data=result["data"],
+                file_name=result["name"],
+                mime="image/png",
+            )
+    else:
+        stego = st.file_uploader(
+            "Select the PNG with a hidden message", type=["png"], key="reveal_up"
+        )
+        password = st.text_input("Password", type="password", key="reveal_pw")
+
+        if stego is not None and password and st.button("Reveal message"):
+            text, status = extract_text_from_image(stego.getvalue(), password)
+            if text is None:
+                st.error(status)
+            else:
+                st.success(status)
+                st.text_area("Hidden message", value=text, disabled=True)
+
+
+def render_compare():
+    st.subheader("Compare two images")
+
+    col_one, col_two = st.columns(2)
+    first = col_one.file_uploader("First image", type=SUPPORTED_TYPES, key="cmp_one")
+    second = col_two.file_uploader("Second image", type=SUPPORTED_TYPES, key="cmp_two")
+
+    if first is None or second is None:
+        return
+
+    try:
+        first_bytes = first.getvalue()
+        second_bytes = second.getvalue()
+        first_image = Image.open(io.BytesIO(first_bytes))
+        second_image = Image.open(io.BytesIO(second_bytes))
+    except Exception:
+        st.error("One of the files is not a valid image.")
+        return
+
+    col_one.image(first_image)
+    col_two.image(second_image)
+
+    first_hash = calculate_sha256(first_bytes)
+    second_hash = calculate_sha256(second_bytes)
+    distance = hamming_distance(
+        calculate_perceptual_hash(first_image),
+        calculate_perceptual_hash(second_image),
+    )
+    similarity = 100 - (distance / 64 * 100)
+
+    if first_hash == second_hash:
+        st.success("Files are byte-for-byte identical (same SHA-256).")
+    elif distance <= 5:
+        st.warning(
+            "Files differ at byte level but look visually similar. "
+            "They may be recompressed, resized, or lightly edited."
+        )
+    else:
+        st.error("Files differ and look visually different.")
+
+    st.metric("Visual similarity", f"{similarity:.1f}%")
+    st.write(f"Perceptual hash distance: {distance} of 64 bits")
+
+
+def render_history():
+    st.subheader("Scan history")
+    scans = read_table(
+        "SELECT id, file_name, risk_score, risk_level, scan_time FROM scans ORDER BY id DESC"
+    )
+    if scans.empty:
+        st.info("No scans saved yet.")
+    else:
+        st.dataframe(scans, use_container_width=True)
+
+    st.subheader("Vault history")
+    vault = read_table(
+        "SELECT id, original_file_name, encrypted_file_name, created_at, "
+        "last_integrity_status FROM vault_records ORDER BY id DESC"
+    )
+    if vault.empty:
+        st.info("No encrypted images yet.")
+    else:
+        st.dataframe(vault, use_container_width=True)
+
+
+def render_responsible_use():
+    st.subheader("Responsible use")
+    st.write(
+        """
+        TrustLens Vault is designed for defensive security, privacy, and
+        media-integrity education.
+
+        - Steganalysis results are indicators, not proof.
+        - A clean result does not guarantee that an image is safe.
+        - Encryption protects confidentiality but does not prove authenticity.
+        - Hidden-text features are for learning, watermarking, and demonstrations.
+        - Do not use this tool to hide unlawful or harmful material.
+        - Use only images you own or synthetic test images.
+        - Do not process real personal, confidential, or government documents.
+        """
+    )
+
 
 def main():
     st.set_page_config(page_title=APP_TITLE, page_icon="🛡️", layout="wide")
-    init_db()
+    init_database()
 
     st.title("🛡️ TrustLens Vault")
-    st.caption(
-        "Offline image integrity scanner and secure image vault. "
-        "All processing happens locally on your computer."
-    )
+    st.caption("Offline image security and integrity auditing system.")
 
-    tabs = st.tabs(
+    (
+        tab_home,
+        tab_scan,
+        tab_vault,
+        tab_decrypt,
+        tab_hide,
+        tab_compare,
+        tab_history,
+        tab_responsible,
+    ) = st.tabs(
         [
             "Home",
             "Scan Image",
             "Secure Vault",
-            "Decrypt & Verify",
+            "Decrypt and Verify",
+            "Hide and Reveal Text",
+            "Compare Images",
             "History",
             "Responsible Use",
         ]
     )
 
-    with tabs[0]:
-        st.subheader("What TrustLens Vault does")
-        st.write(
-            """
-            TrustLens Vault helps you:
-            - Scan images for integrity and hidden-data indicators.
-            - Encrypt private images with a password.
-            - Decrypt images later and verify they match the original.
-            - Maintain a local audit history.
-            """
-        )
-
-        st.info(
-            "TrustLens Vault does not upload files to the internet. "
-            "All scanning, encryption, decryption, and storage remain local."
-        )
-
-    with tabs[1]:
-        st.subheader("Scan an image")
-
-        uploaded_file = st.file_uploader(
-            "Upload an image",
-            type=SUPPORTED_IMAGE_TYPES,
-        )
-
-        if uploaded_file is not None:
-            file_bytes = uploaded_file.getvalue()
-
-            with st.spinner("Scanning image locally..."):
-                result = analyse_image(file_bytes, uploaded_file.name)
-
-            st.success("Scan complete.")
-
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Risk score", result["risk_score"])
-            col2.metric("Risk level", result["risk_level"])
-            col3.metric("File size", f"{result['file_size'] / 1024:.2f} KB")
-
-            st.write("**SHA-256**")
-            st.code(result["sha256"])
-
-            st.write("**Perceptual hash**")
-            st.code(result["perceptual_hash"])
-
-            st.subheader("Findings")
-
-            if not result["findings"]:
-                st.success("No obvious integrity or steganalysis indicators were found.")
-            else:
-                for finding in result["findings"]:
-                    with st.expander(finding["finding"]):
-                        st.write(f"**Evidence:** {finding['evidence']}")
-                        st.write(f"**Explanation:** {finding['explanation']}")
-                        st.write(f"**Risk contribution:** {finding['score']}")
-
-            st.subheader("LSB analysis")
-            st.json(result["lsb_analysis"])
-
-            st.subheader("Metadata")
-            if result["metadata"]:
-                st.json(result["metadata"])
-            else:
-                st.warning("No readable metadata was found.")
-
-            notes = st.text_area("Add reviewer notes")
-
-            if st.button("Save scan to local history"):
-                result["user_notes"] = notes
-                scan_id = save_scan(result)
-                st.success(f"Scan saved with ID {scan_id}.")
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-                if st.button("Export JSON report"):
-                    path = create_json_report(result)
-                    st.success(f"Report saved: {path}")
-
-            with col2:
-                if st.button("Export CSV report"):
-                    path = create_csv_report(result)
-                    st.success(f"Report saved: {path}")
-
-    with tabs[2]:
-        st.subheader("Secure Vault — encrypt an image")
-
-        st.warning(
-            "Use a strong, unique password. If you lose it, the encrypted image cannot be recovered."
-        )
-
-        encrypt_file = st.file_uploader(
-            "Select an image to encrypt",
-            type=SUPPORTED_IMAGE_TYPES,
-            key="encrypt_upload",
-        )
-
-        password = st.text_input(
-            "Encryption password",
-            type="password",
-            help="This password is never stored.",
-        )
-
-        if encrypt_file is not None and password:
-            file_bytes = encrypt_file.getvalue()
-            original_hash = calculate_sha256(file_bytes)
-            image = Image.open(io.BytesIO(file_bytes))
-            perceptual_hash = calculate_perceptual_hash(image)
-
-            st.write("**Original SHA-256**")
-            st.code(original_hash)
-
-            if st.button("Encrypt and create vault record"):
-                encrypted_bytes, salt, nonce = encrypt_image(file_bytes, password)
-
-                encrypted_name = (
-                    Path(encrypt_file.name).stem + "_" +
-                    datetime.utcnow().strftime("%Y%m%d_%H%M%S") + ".tlen"
-                )
-
-                encrypted_path = REPORT_DIR / encrypted_name
-
-                with open(encrypted_path, "wb") as file:
-                    file.write(encrypted_bytes)
-
-                vault_record = {
-                    "original_file_name": encrypt_file.name,
-                    "encrypted_file_name": encrypted_name,
-                    "original_sha256": original_hash,
-                    "perceptual_hash": perceptual_hash,
-                    "salt": base64.b64encode(salt).decode(),
-                    "nonce": base64.b64encode(nonce).decode(),
-                    "algorithm": ALGORITHM,
-                    "kdf": KDF_NAME,
-                    "created_at": datetime.utcnow().isoformat(),
-                }
-
-                vault_id = save_vault_record(vault_record)
-
-                st.success("Image encrypted successfully.")
-                st.write(f"**Encrypted file:** `{encrypted_path}`")
-                st.write(f"**Vault record ID:** {vault_id}")
-
-                st.download_button(
-                    "Download encrypted file",
-                    data=encrypted_bytes,
-                    file_name=encrypted_name,
-                    mime="application/octet-stream",
-                )
-
-    with tabs[3]:
-        st.subheader("Decrypt and verify integrity")
-
-        encrypted_file = st.file_uploader(
-            "Select a TrustLens Vault encrypted file",
-            type=["tlen"],
-            key="decrypt_upload",
-        )
-
-        decrypt_password = st.text_input(
-            "Decryption password",
-            type="password",
-            key="decrypt_password",
-        )
-
-        if encrypted_file is not None and decrypt_password:
-            encrypted_bytes = encrypted_file.getvalue()
-
-            if st.button("Decrypt and verify"):
-                decrypted_bytes, message = decrypt_image(encrypted_bytes, decrypt_password)
-
-                if decrypted_bytes is None:
-                    st.error(message)
-                else:
-                    try:
-                        decrypted_image = Image.open(io.BytesIO(decrypted_bytes))
-                        st.success(message)
-
-                        decrypted_hash = calculate_sha256(decrypted_bytes)
-
-                        st.write("**Decrypted image**")
-                        st.image(decrypted_image)
-
-                        st.write("**Decrypted SHA-256**")
-                        st.code(decrypted_hash)
-
-                        conn = sqlite3.connect(DB_PATH)
-                        cursor = conn.cursor()
-                        cursor.execute(
-                            "SELECT id, original_sha256 FROM vault_records WHERE encrypted_file_name = ?",
-                            (encrypted_file.name,),
-                        )
-                        record = cursor.fetchone()
-                        conn.close()
-
-                        if record:
-                            vault_id, original_hash = record
-
-                            if decrypted_hash == original_hash:
-                                integrity_status = "Original image restored successfully."
-                                st.success(integrity_status)
-                            else:
-                                integrity_status = "Integrity mismatch detected."
-                                st.error(integrity_status)
-
-                            update_vault_decryption(vault_id, integrity_status)
-                        else:
-                            st.warning(
-                                "Decryption succeeded, but no matching vault record was found locally."
-                            )
-
-                    except Exception:
-                        st.error(
-                            "Decryption completed, but the recovered data is not a valid image."
-                        )
-
-    with tabs[4]:
-        st.subheader("Scan history")
-
-        history = get_history()
-
-        if history.empty:
-            st.info("No scans saved yet.")
-        else:
-            st.dataframe(
-                history[
-                    [
-                        "id",
-                        "file_name",
-                        "risk_score",
-                        "risk_level",
-                        "scan_time",
-                    ]
-                ]
-            )
-
-        st.subheader("Vault history")
-
-        vault_history = get_vault_history()
-
-        if vault_history.empty:
-            st.info("No encrypted images saved yet.")
-        else:
-            st.dataframe(
-                vault_history[
-                    [
-                        "id",
-                        "original_file_name",
-                        "encrypted_file_name",
-                        "created_at",
-                        "last_integrity_status",
-                    ]
-                ]
-            )
-
-    with tabs[5]:
-        st.subheader("Responsible use")
-
-        st.write(
-            """
-            TrustLens Vault is designed for defensive security, privacy, and media-integrity education.
-
-            Important limitations:
-            - Steganalysis results are indicators, not proof.
-            - A clean result does not guarantee that a file is safe.
-            - Encryption protects confidentiality but does not prove authenticity.
-            - Do not use this tool to hide unlawful, harmful, or confidential material.
-            - Use only images you own or synthetic test images.
-            - Do not upload real personal, confidential, or government documents.
-            """
-        )
+    with tab_home:
+        render_home()
+    with tab_scan:
+        render_scan()
+    with tab_vault:
+        render_vault()
+    with tab_decrypt:
+        render_decrypt()
+    with tab_hide:
+        render_hide_text()
+    with tab_compare:
+        render_compare()
+    with tab_history:
+        render_history()
+    with tab_responsible:
+        render_responsible_use()
 
 
 if __name__ == "__main__":
